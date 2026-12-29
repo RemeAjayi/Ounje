@@ -1,0 +1,48 @@
+# Ounje
+
+Ounje is a Python learning project for building a household meal planning and grocery agent. The first exercise is local recipe search, which will later become an LLM tool.
+
+## Setup
+
+From the project folder, run `uv sync`. Use `uv run python` to try the exercise in a Python prompt.
+
+## Exercise
+
+1. **Understand.** In `recipes.py`, each recipe must satisfy every filter. Cuisine and spiciness use equality. Cooking time is an inclusive maximum in minutes. `Filter` validates the allowed names.
+2. **Plan.** Trace Moi moi through `cuisine="Nigerian"` and `spicy=False` by hand. At what point do you know the recipe belongs in the result?
+3. **Try.** Implement `search_recipes()` and check the cases below.
+4. **Look back.** Explain why an empty filter list returns every recipe and why matching two filters still returns a recipe only once.
+
+| Filters | Expected recipe names |
+| --- | --- |
+| None supplied | All four recipes, once each |
+| Cuisine Nigerian, spicy false | Moi moi |
+| Cuisine Nigerian, at most 40 minutes | Efo riro |
+| At most 25 minutes | Chicken stir fry |
+| Cuisine Nigerian, at most 25 minutes | No matches |
+| Unknown filter name such as `difficulty` | Pydantic validation error when creating the filter |
+
+## Implementation plan
+
+- Keep `search_recipes()` as a sequential loop when exposing it as an LLM tool. For four in-memory recipes, scheduling work in a thread pool would likely take longer than the filter checks.
+- Consider `ThreadPoolExecutor` when adding independent blocking I/O, such as fetching prices from multiple grocery stores at the same time.
+
+## Test the assistant offline
+
+Run `uv run --offline python -m unittest -v` after setup. The tests use the OpenRouter SDK with a fake HTTP transport. They check tool arguments, local recipe results, and the follow-up request without using an API key or making network calls.
+
+For an optional live check, set `OPENROUTER_API_KEY` in `.env` and run the following from the project folder. The assistant uses `openrouter/free` and sends up to two requests per question, including the follow-up with recipe results.
+
+```sh
+uv run --env-file .env python -c 'from recipes import Assistant; print(Assistant().reply("Find a non-spicy Nigerian recipe."))'
+```
+
+## Model evals
+
+### Find a non-spicy Nigerian recipe
+
+- **Prompt** — “Find a non-spicy Nigerian recipe.”
+- **Tool call passes** if the model requests `search_recipes` with `{"cuisine": "Nigerian", "spicy": false}`. The prompt gives no cooking-time limit, so that filter should be omitted or null.
+- **Final answer passes** if the model recommends Moi moi without recommending any other recipe. The wording can vary.
+
+Record each check separately. The offline tests supply a scripted tool call and answer. A live eval grades the tool call and answer the model produces for the prompt.
