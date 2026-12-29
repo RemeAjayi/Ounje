@@ -6,9 +6,35 @@ Ounje is a Python learning project for building a household meal planning and gr
 
 From the project folder, run `uv sync`. Use `uv run python` to try the exercise in a Python prompt.
 
+## Chat and query history
+
+With `OPENROUTER_API_KEY` set in `.env`, start a terminal chat:
+
+```sh
+uv run --env-file .env python -m app chat
+```
+
+Enter your name to select a local profile. A new name creates a profile with a UUID. Enter the same name next time to keep queries, feedback, and preferences linked to that profile. You can also pass `--user-id` to select an existing profile directly. Type `/quit` to exit.
+
+To find and import recipes from the web, start a chat with web tools enabled:
+
+```sh
+uv run --env-file .env python -m app chat --web
+```
+
+Ask for a recipe, then say “I like that recipe” or “Save that recipe” once you've picked one. Ounje opens the source page and saves its URL, ingredients, and preparation steps to your profile. The same source URL is saved once per user. Web search can spend OpenRouter credits even with the free model router.
+
+View recent queries without calling OpenRouter:
+
+```sh
+uv run --offline python -m app queries --limit 20
+```
+
+The query list shows the prompt, time, user when available, and reply status. Queries and answers are stored locally in SQLite.
+
 ## Exercise
 
-1. **Understand.** In `recipes.py`, each recipe must satisfy every filter. Cuisine and spiciness use equality. Cooking time is an inclusive maximum in minutes. `Filter` validates the allowed names.
+1. **Understand.** In `model.py`, each recipe must satisfy every filter. Cuisine and spiciness use equality. Cooking time is an inclusive maximum in minutes. `Filter` validates the allowed names.
 2. **Plan.** Trace Moi moi through `cuisine="Nigerian"` and `spicy=False` by hand. At what point do you know the recipe belongs in the result?
 3. **Try.** Implement `search_recipes()` and check the cases below.
 4. **Look back.** Explain why an empty filter list returns every recipe and why matching two filters still returns a recipe only once.
@@ -24,8 +50,11 @@ From the project folder, run `uv sync`. Use `uv run python` to try the exercise 
 
 ## Implementation plan
 
+- Keep SQL execution in `db.py`. Model tools call database functions and handle tool inputs and results in `model.py`.
 - Keep `search_recipes()` as a sequential loop when exposing it as an LLM tool. For four in-memory recipes, scheduling work in a thread pool would likely take longer than the filter checks.
 - Consider `ThreadPoolExecutor` when adding independent blocking I/O, such as fetching prices from multiple grocery stores at the same time.
+
+The feedback tool is available when the app passes an existing user's ID to `Assistant.reply(question, user_id=user_id)`. The model supplies the saved recipe name and the feedback text.
 
 ## Test the assistant offline
 
@@ -34,7 +63,7 @@ Run `uv run --offline python -m unittest -v` after setup. The tests use the Open
 For an optional live check, set `OPENROUTER_API_KEY` in `.env` and run the following from the project folder. The assistant uses `openrouter/free` and sends up to two requests per question, including the follow-up with recipe results.
 
 ```sh
-uv run --env-file .env python -c 'from recipes import Assistant; print(Assistant().reply("Find a non-spicy Nigerian recipe."))'
+uv run --env-file .env python -c 'from model import Assistant; print(Assistant().reply("Find a non-spicy Nigerian recipe."))'
 ```
 
 ## Model evals

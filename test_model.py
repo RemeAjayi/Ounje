@@ -4,7 +4,7 @@ import unittest
 import httpx
 from openrouter import OpenRouter
 
-from recipes import Assistant
+from model import Assistant
 
 
 def response_body(request, output):

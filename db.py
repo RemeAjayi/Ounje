@@ -1,7 +1,10 @@
+import json
 import sqlite3
+from collections import defaultdict
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 
@@ -182,7 +185,7 @@ def _migrate_to_uuid_keys(connection: sqlite3.Connection) -> None:
 
 
 def _initialize(connection: sqlite3.Connection) -> None:
-    if connection.execute("PRAGMA user_version").fetchone()[0] >= 3:
+    if connection.execute("PRAGMA user_version").fetchone()[0] >= 6:
         return
 
     with connection:
@@ -195,7 +198,34 @@ def _initialize(connection: sqlite3.Connection) -> None:
             _add_recipe_details(connection)
         if version < 3:
             _migrate_to_uuid_keys(connection)
-            connection.execute("PRAGMA user_version = 3")
+        if version < 4:
+            connection.execute("""
+                CREATE TABLE chat_queries (
+                    id TEXT NOT NULL PRIMARY KEY,
+                    conversation_id TEXT NOT NULL,
+                    user_id TEXT REFERENCES users(id),
+                    question TEXT NOT NULL,
+                    answer TEXT,
+                    error TEXT,
+                    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                )
+            """)
+            connection.execute("CREATE INDEX chat_queries_conversation ON chat_queries (conversation_id)")
+        if version < 5:
+            connection.execute(f"""
+                CREATE TABLE user_preferences (
+                    id TEXT NOT NULL PRIMARY KEY DEFAULT ({UUID_DEFAULT}) CHECK (id GLOB '{UUID_PATTERN}'),
+                    user_id TEXT NOT NULL REFERENCES users(id),
+                    preference TEXT NOT NULL CHECK (length(trim(preference)) > 0),
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE (user_id, preference)
+                )
+            """)
+        if version < 6:
+            connection.execute("ALTER TABLE recipes ADD COLUMN source_url TEXT")
+            connection.execute("ALTER TABLE recipes ADD COLUMN instructions TEXT NOT NULL DEFAULT '[]'")
+            connection.execute("CREATE UNIQUE INDEX recipes_owner_source ON recipes (user_id, source_url)")
+            connection.execute("PRAGMA user_version = 6")
 
 
 @contextmanager
@@ -206,6 +236,65 @@ def connect_db() -> Iterator[sqlite3.Connection]:
         _initialize(connection)
         with connection:
             yield connection
+
+
+def fetch_recipes() -> list[dict[str, Any]]:
+    """Read recipes and their ingredients from one database snapshot."""
+    ingredients_by_recipe = defaultdict(list)
+    with connect_db() as connection:
+        connection.execute("BEGIN")
+        rows = connection.execute("""
+            SELECT user_id, recipe_id, name, cuisine, spicy, cooking_time, description, source_url, instructions
+            FROM recipes ORDER BY rowid
+        """).fetchall()
+        for row in connection.execute(
+            "SELECT user_id, recipe_id, ingredient, quantity, unit FROM recipe_ingredients ORDER BY ingredient"
+        ):
+            key = (row["user_id"], row["recipe_id"])
+            ingredients_by_recipe[key].append({
+                "ingredient": row["ingredient"],
+                "quantity": row["quantity"],
+                "unit": row["unit"],
+            })
+
+    recipes = []
+    for row in rows:
+        recipe = dict(row)
+        recipe["spicy"] = bool(recipe["spicy"])
+        recipe["instructions"] = json.loads(recipe["instructions"])
+        recipe["ingredients"] = ingredients_by_recipe[(recipe["user_id"], recipe["recipe_id"])]
+        recipes.append(recipe)
+    return recipes
+
+
+def save_recipe(user_id: str, recipe: dict[str, Any]) -> str:
+    """Save a validated web recipe and its ingredients in one transaction."""
+    with connect_db() as connection:
+        saved = connection.execute("""
+            INSERT INTO recipes (user_id, name, cuisine, spicy, cooking_time, description, source_url, instructions)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (user_id, source_url) DO NOTHING
+            RETURNING recipe_id
+        """, (
+            user_id, recipe["name"], recipe["cuisine"], recipe["spicy"], recipe["cooking_time"],
+            recipe["description"], recipe["source_url"], json.dumps(recipe["instructions"]),
+        )).fetchone()
+        if saved is None:
+            existing = connection.execute(
+                "SELECT recipe_id FROM recipes WHERE user_id = ? AND source_url = ?",
+                (user_id, recipe["source_url"]),
+            ).fetchone()
+            return existing["recipe_id"]
+
+        recipe_id = saved["recipe_id"]
+        connection.executemany("""
+            INSERT INTO recipe_ingredients (user_id, recipe_id, ingredient, quantity, unit)
+            VALUES (?, ?, ?, ?, ?)
+        """, (
+            (user_id, recipe_id, item["ingredient"], item["quantity"], item["unit"])
+            for item in recipe["ingredients"]
+        ))
+        return recipe_id
 
 
 def save_feedback(user_id: str, recipe_user_id: str, recipe_id: str, feedback: str) -> None:
@@ -221,6 +310,67 @@ def save_feedback(user_id: str, recipe_user_id: str, recipe_id: str, feedback: s
         """, (user_id, recipe_user_id, recipe_id, feedback))
         if saved.rowcount == 0:
             raise ValueError("Feedback for this recipe ID already belongs to a different recipe owner.")
+
+
+def save_preference(user_id: str, preference: str) -> None:
+    """Save a preference once per user and exact text."""
+    with connect_db() as connection:
+        connection.execute("""
+            INSERT INTO user_preferences (user_id, preference) VALUES (?, ?)
+            ON CONFLICT (user_id, preference) DO NOTHING
+        """, (user_id, preference.strip()))
+
+
+def start_chat_query(conversation_id: str, user_id: str | None, question: str) -> str:
+    query_id = str(uuid4())
+    with connect_db() as connection:
+        connection.execute(
+            "INSERT INTO chat_queries (id, conversation_id, user_id, question) VALUES (?, ?, ?, ?)",
+            (query_id, conversation_id, user_id, question),
+        )
+    return query_id
+
+
+def finish_chat_query(query_id: str, *, answer: str | None = None, error: str | None = None) -> None:
+    with connect_db() as connection:
+        connection.execute("UPDATE chat_queries SET answer = ?, error = ? WHERE id = ?", (answer, error, query_id))
+
+
+def fetch_chat_queries(conversation_id: str | None = None, *, limit: int = 100) -> list[dict[str, Any]]:
+    with connect_db() as connection:
+        rows = connection.execute("""
+            SELECT q.id, q.question, q.answer, q.error, q.created_at, users.name AS user_name
+            FROM chat_queries AS q LEFT JOIN users ON q.user_id = users.id
+            WHERE (? IS NULL OR q.conversation_id = ?)
+            ORDER BY q.rowid DESC LIMIT ?
+        """, (conversation_id, conversation_id, limit)).fetchall()
+    return [dict(row) for row in rows]
+
+
+def fetch_user_name(user_id: str) -> str | None:
+    with connect_db() as connection:
+        row = connection.execute("SELECT name FROM users WHERE id = ?", (user_id,)).fetchone()
+    return row["name"] if row else None
+
+
+def get_or_create_user(name: str) -> str:
+    name = name.strip()
+    if not name:
+        raise ValueError("Enter a name for your local profile.")
+
+    with connect_db() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        matches = [
+            row["id"] for row in connection.execute("SELECT id, name FROM users")
+            if row["name"].strip().casefold() == name.casefold()
+        ]
+        if len(matches) > 1:
+            raise ValueError("Several profiles share that name. Specify one with --user-id.")
+        if matches:
+            return matches[0]
+
+        user = connection.execute("INSERT INTO users (name) VALUES (?) RETURNING id", (name,)).fetchone()
+        return user["id"]
 
 
 if __name__ == "__main__":
