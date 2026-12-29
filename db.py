@@ -10,12 +10,6 @@ from uuid import uuid4
 
 DB_PATH = Path(__file__).with_name("ounje.sqlite3")
 UUID_PATTERN = "-".join("[0-9a-f]" * length for length in (8, 4, 4, 4, 12))
-UUID_DEFAULT = """
-    lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-4' ||
-          substr(hex(randomblob(2)), 2) || '-' ||
-          substr('89ab', 1 + (random() & 3), 1) || substr(hex(randomblob(2)), 2) ||
-          '-' || hex(randomblob(6)))
-"""
 
 
 def _create_base_schema(connection: sqlite3.Connection) -> None:
@@ -117,14 +111,14 @@ def _migrate_to_uuid_keys(connection: sqlite3.Connection) -> None:
 
     connection.execute(f"""
         CREATE TABLE users (
-            id TEXT NOT NULL PRIMARY KEY DEFAULT ({UUID_DEFAULT}) CHECK (id GLOB '{UUID_PATTERN}'),
+            id TEXT NOT NULL PRIMARY KEY CHECK (id GLOB '{UUID_PATTERN}'),
             name TEXT NOT NULL
         )
     """)
     connection.execute(f"""
         CREATE TABLE recipes (
             user_id TEXT NOT NULL REFERENCES users(id),
-            recipe_id TEXT NOT NULL DEFAULT ({UUID_DEFAULT}) CHECK (recipe_id GLOB '{UUID_PATTERN}'),
+            recipe_id TEXT NOT NULL CHECK (recipe_id GLOB '{UUID_PATTERN}'),
             name TEXT NOT NULL,
             cuisine TEXT NOT NULL,
             spicy INTEGER NOT NULL CHECK (spicy IN (0, 1)),
@@ -158,7 +152,11 @@ def _migrate_to_uuid_keys(connection: sqlite3.Connection) -> None:
 
     for table in ("legacy_users", "legacy_recipes"):
         connection.execute(f"ALTER TABLE {table} ADD COLUMN uuid TEXT")
-        connection.execute(f"UPDATE {table} SET uuid = {UUID_DEFAULT}")
+        rows = connection.execute(f"SELECT id FROM {table}").fetchall()
+        connection.executemany(
+            f"UPDATE {table} SET uuid = ? WHERE id = ?",
+            ((str(uuid4()), row["id"]) for row in rows),
+        )
 
     library_user_id = str(uuid4())
     connection.execute("INSERT INTO users (id, name) VALUES (?, ?)", (library_user_id, "Ounje Recipe Library"))
@@ -214,7 +212,7 @@ def _initialize(connection: sqlite3.Connection) -> None:
         if version < 5:
             connection.execute(f"""
                 CREATE TABLE user_preferences (
-                    id TEXT NOT NULL PRIMARY KEY DEFAULT ({UUID_DEFAULT}) CHECK (id GLOB '{UUID_PATTERN}'),
+                    id TEXT NOT NULL PRIMARY KEY CHECK (id GLOB '{UUID_PATTERN}'),
                     user_id TEXT NOT NULL REFERENCES users(id),
                     preference TEXT NOT NULL CHECK (length(trim(preference)) > 0),
                     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -269,24 +267,23 @@ def fetch_recipes() -> list[dict[str, Any]]:
 
 def save_recipe(user_id: str, recipe: dict[str, Any]) -> str:
     """Save a validated web recipe and its ingredients in one transaction."""
+    recipe_id = str(uuid4())
     with connect_db() as connection:
         saved = connection.execute("""
-            INSERT INTO recipes (user_id, name, cuisine, spicy, cooking_time, description, source_url, instructions)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO recipes (user_id, recipe_id, name, cuisine, spicy, cooking_time, description, source_url, instructions)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT (user_id, source_url) DO NOTHING
-            RETURNING recipe_id
         """, (
-            user_id, recipe["name"], recipe["cuisine"], recipe["spicy"], recipe["cooking_time"],
+            user_id, recipe_id, recipe["name"], recipe["cuisine"], recipe["spicy"], recipe["cooking_time"],
             recipe["description"], recipe["source_url"], json.dumps(recipe["instructions"]),
-        )).fetchone()
-        if saved is None:
+        ))
+        if saved.rowcount == 0:
             existing = connection.execute(
                 "SELECT recipe_id FROM recipes WHERE user_id = ? AND source_url = ?",
                 (user_id, recipe["source_url"]),
             ).fetchone()
             return existing["recipe_id"]
 
-        recipe_id = saved["recipe_id"]
         connection.executemany("""
             INSERT INTO recipe_ingredients (user_id, recipe_id, ingredient, quantity, unit)
             VALUES (?, ?, ?, ?, ?)
@@ -316,9 +313,9 @@ def save_preference(user_id: str, preference: str) -> None:
     """Save a preference once per user and exact text."""
     with connect_db() as connection:
         connection.execute("""
-            INSERT INTO user_preferences (user_id, preference) VALUES (?, ?)
+            INSERT INTO user_preferences (id, user_id, preference) VALUES (?, ?, ?)
             ON CONFLICT (user_id, preference) DO NOTHING
-        """, (user_id, preference.strip()))
+        """, (str(uuid4()), user_id, preference.strip()))
 
 
 def start_chat_query(conversation_id: str, user_id: str | None, question: str) -> str:
@@ -369,8 +366,9 @@ def get_or_create_user(name: str) -> str:
         if matches:
             return matches[0]
 
-        user = connection.execute("INSERT INTO users (name) VALUES (?) RETURNING id", (name,)).fetchone()
-        return user["id"]
+        user_id = str(uuid4())
+        connection.execute("INSERT INTO users (id, name) VALUES (?, ?)", (user_id, name))
+        return user_id
 
 
 if __name__ == "__main__":

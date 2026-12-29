@@ -1,6 +1,6 @@
 # Ounje
 
-Ounje is a Python learning project for building a household meal planning and grocery agent. The first exercise is local recipe search, which will later become an LLM tool.
+Ounje is a household meal planning and grocery agent. The first exercise is local recipe search, which will later become an LLM tool.
 
 ## Setup
 
@@ -23,6 +23,24 @@ uv run --env-file .env python -m app chat --web
 ```
 
 Ask for a recipe, then say “I like that recipe” or “Save that recipe” once you've picked one. Ounje opens the source page and saves its URL, ingredients, and preparation steps to your profile. The same source URL is saved once per user. Web search can spend OpenRouter credits even with the free model router.
+
+### Use Ollama locally
+
+Start Ollama and make sure a tool-capable model is installed. The default is `qwen3.5:2b`. Use `ollama pull qwen3.5:2b` if you want to install that model, or choose an installed model with `--model`.
+
+```sh
+uv run --offline python -m app chat --provider ollama
+```
+
+Ollama uses its local Responses API at `http://127.0.0.1:11434` by default. Set `OLLAMA_HOST` to override the address or `OLLAMA_MODEL` to override the default model. Local recipe search, feedback, and preferences work with either provider.
+
+For Ollama web search and recipe imports, set `OLLAMA_API_KEY` in `.env` and enable `--web`. The model runs locally. Ounje sends search queries and page URLs to Ollama's hosted web tools.
+
+```sh
+uv run --env-file .env python -m app chat --provider ollama --web
+```
+
+### View saved queries
 
 View recent queries without calling OpenRouter:
 
@@ -75,3 +93,12 @@ uv run --env-file .env python -c 'from model import Assistant; print(Assistant()
 - **Final answer passes** if the model recommends Moi moi without recommending any other recipe. The wording can vary.
 
 Record each check separately. The offline tests supply a scripted tool call and answer. A live eval grades the tool call and answer the model produces for the prompt.
+
+
+TODO
+- Fix web search
+- Evals to check that the agent saves the users feedback and preferences
+- Evals to check that the agent searches the web
+- Evals to check the agent saves only recipes the user likes
+- RAG with recipe books uploaded by users - start with Afrobowls & cite
+- Learn other topics from the plan
