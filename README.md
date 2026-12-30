@@ -83,11 +83,3 @@ Run `uv run python -m unittest -v`. The tests use fake HTTP responses to check t
 
 Record each check separately. The offline tests supply a scripted tool call and answer. A live eval grades the tool call and answer the model produces for the prompt.
 
-
-TODO
-- Fix web search
-- Evals to check that the agent saves the users feedback and preferences
-- Evals to check that the agent searches the web
-- Evals to check the agent saves only recipes the user likes
-- RAG with recipe books uploaded by users - start with Afrobowls & cite
-- Learn other topics from the plan
