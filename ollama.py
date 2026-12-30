@@ -9,6 +9,11 @@ class OllamaError(RuntimeError):
     """An Ollama model or web request did not complete."""
 
 
+def require_web_backend() -> None:
+    if not (os.getenv("SEARXNG_URL") or os.getenv("OLLAMA_API_KEY")):
+        raise OllamaError("Set SEARXNG_URL or OLLAMA_API_KEY to use web search with Ollama.")
+
+
 def _post_json(url: str, payload: dict[str, Any], *, api_key: str | None = None) -> dict[str, Any]:
     headers = {"Content-Type": "application/json"}
     if api_key is not None:
@@ -51,7 +56,7 @@ def send_ollama(payload: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-def web_search(query: str, api_key: str) -> list[dict[str, str]]:
+def web_search(query: str, api_key: str | None) -> list[dict[str, str]]:
     response = _post_json("https://ollama.com/api/web_search", {"query": query, "max_results": 3}, api_key=api_key)
     results = response.get("results") or []
     return [
@@ -60,7 +65,7 @@ def web_search(query: str, api_key: str) -> list[dict[str, str]]:
     ]
 
 
-def web_fetch(url: str, api_key: str) -> dict[str, str]:
+def web_fetch(url: str, api_key: str | None) -> dict[str, str]:
     response = _post_json("https://ollama.com/api/web_fetch", {"url": url}, api_key=api_key)
     content = response.get("content")
     if not isinstance(content, str) or not content.strip():

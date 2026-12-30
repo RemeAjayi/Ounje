@@ -2,3 +2,4 @@
 __pycache__/
 .env
 ounje.sqlite3*
+ounje.trace.log

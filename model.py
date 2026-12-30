@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 from sqlite3 import IntegrityError
 from typing import Annotated, Any, Literal, Protocol
@@ -8,6 +9,9 @@ from pydantic import BaseModel, ConfigDict, Field, HttpUrl, ValidationError
 
 import db
 import ollama
+import searxng
+
+trace = logging.getLogger("ounje.trace")
 
 FilterName = Literal["cuisine", "spicy", "cooking_time"]
 
@@ -239,10 +243,20 @@ def _run_recipe_tool(
 
 def _response_output(response: dict[str, Any]) -> list[dict[str, Any]]:
     if response.get("status") != "completed":
+        trace.info("Model response did not complete status=%r", response.get("status"))
         error = response.get("error")
         message = error.get("message") if isinstance(error, dict) else error
         raise RuntimeError(message or f'Response ended as {response.get("status")}')
     return response["output"]
+
+
+def _trace_tool_result(name: str, result: Any) -> None:
+    if isinstance(result, list):
+        trace.info("Tool %s returned %d results", name, len(result))
+    elif isinstance(result, dict):
+        trace.info("Tool %s finished status=%s", name, result.get("status", "ok"))
+    else:
+        trace.info("Tool %s finished", name)
 
 
 def _tool_output(call: dict[str, Any], result: Any) -> dict[str, str]:
@@ -256,6 +270,7 @@ def _answer(response: dict[str, Any], source_urls: set[str]) -> str:
         for part in item["content"] if part["type"] == "output_text"
     ).strip()
     if not text:
+        trace.info("Model response had no answer text")
         raise RuntimeError(f'Empty reply (response {response.get("id")})')
     sources = [url for url in sorted(source_urls) if url not in text]
     if sources:
@@ -302,11 +317,13 @@ class OpenRouterAssistant:
         web_attempted = False
         local_miss = False
 
-        for tool_choice in (("auto", "auto", "none") if web else ("auto", "none")):
+        tool_choices = ("auto", "auto", "none") if web else ("auto", "none")
+        for attempt, tool_choice in enumerate(tool_choices, start=1):
             web_fallback = web and local_miss and not web_attempted and tool_choice == "auto"
             request_instructions = instructions
             if web_fallback:
                 request_instructions += " Local search found no match. Run web search now using the user's dish and constraints."
+            trace.info("Model request %d/%d provider=openrouter tools=%s", attempt, len(tool_choices), tool_choice)
             response = client.responses.send(
                 model=self.model,
                 input=conversation,
@@ -319,6 +336,8 @@ class OpenRouterAssistant:
 
             output = _response_output(response)
             for item in output:
+                if item["type"] in {"openrouter:web_search", "web_search_call", "openrouter:web_fetch"}:
+                    trace.info("Hosted tool %s status=%s", item["type"], item.get("status", "reported"))
                 if item["type"] in {"openrouter:web_search", "web_search_call"}:
                     web_attempted = True
                 if (item["type"] == "openrouter:web_fetch" and item.get("status") == "completed"
@@ -335,11 +354,15 @@ class OpenRouterAssistant:
                     return "I found no matching saved recipe, and OpenRouter returned no web search result for this request."
                 return _answer(response, fetched_urls)
             if tool_choice == "none":
+                trace.info("Model requested tools on the final response %s", ", ".join(call["name"] for call in calls))
                 break
             conversation.extend(output)
             for call in calls:
-                result = _run_recipe_tool(call["name"], call["arguments"], user_id, web, fetched_urls)
-                local_miss = local_miss or (call["name"] == "search_recipes" and not result)
+                name = call["name"]
+                trace.info("Tool %s started", name)
+                result = _run_recipe_tool(name, call["arguments"], user_id, web, fetched_urls)
+                _trace_tool_result(name, result)
+                local_miss = local_miss or (name == "search_recipes" and not result)
                 conversation.append(_tool_output(call, result))
 
         raise RuntimeError("The model requested another tool call instead of a final answer.")
@@ -372,8 +395,10 @@ class OllamaAssistant:
         web: bool = False,
     ) -> str:
         api_key = os.getenv("OLLAMA_API_KEY") if web else None
-        if web and not api_key:
-            raise ollama.OllamaError("Set OLLAMA_API_KEY to use Ollama web search.")
+        searxng_url = os.getenv("SEARXNG_URL") if web else None
+        if web:
+            ollama.require_web_backend()
+            trace.info("Ollama web backend %s", "searxng" if searxng_url else "ollama")
 
         conversation = [*(history or []), {"role": "user", "content": question}]
         instructions, tools = _recipe_context(user_id, web)
@@ -383,9 +408,12 @@ class OllamaAssistant:
 
         used_web_tools: set[str] = set()
         fetched_urls: set[str] = set()
+        failed_fetch_urls: set[str] = set()
         search_urls: set[str] = set()
         local_miss = False
         request_limit = 5 if web else 2
+        if searxng_url:
+            request_limit += 2
         for attempt in range(request_limit):
             final = attempt == request_limit - 1
             web_fallback = web and local_miss and "web_search" not in used_web_tools and not fetched_urls and not final
@@ -395,6 +423,8 @@ class OllamaAssistant:
             if web_fallback:
                 request["instructions"] += " Local search found no match. Call web_search now using the user's dish and constraints."
 
+            trace.info("Model request %d/%d provider=ollama tools=%s", attempt + 1, request_limit,
+                       "off" if final else "web_search" if web_fallback else "on")
             response = ollama.send_ollama(request)
             output = _response_output(response)
             calls = [item for item in output if item["type"] == "function_call"]
@@ -403,24 +433,30 @@ class OllamaAssistant:
                     return "I found no matching saved recipe, and Ollama did not run a web search."
                 return _answer(response, fetched_urls or search_urls)
             if final:
+                trace.info("Model requested tools on the final response %s", ", ".join(call["name"] for call in calls))
                 break
 
             conversation.extend(output)
             for call in calls:
                 name = call["name"]
                 arguments = call["arguments"]
-                if api_key and name in {"web_search", "web_fetch"}:
-                    result = self._run_web_tool(name, arguments, api_key, used_web_tools, fetched_urls, search_urls)
+                trace.info("Tool %s started", name)
+                if web and name in {"web_search", "web_fetch"}:
+                    result = self._run_web_tool(
+                        name, arguments, api_key, searxng_url, used_web_tools, fetched_urls, failed_fetch_urls,
+                        search_urls,
+                    )
                 else:
                     result = _run_recipe_tool(name, arguments, user_id, web, fetched_urls)
                     local_miss = local_miss or (name == "search_recipes" and not result)
+                _trace_tool_result(name, result)
                 conversation.append(_tool_output(call, result))
 
         raise RuntimeError("The model requested another tool call instead of a final answer.")
 
     def _run_web_tool(
-        self, name: str, arguments: str, api_key: str,
-        used: set[str], fetched_urls: set[str], search_urls: set[str],
+        self, name: str, arguments: str, api_key: str | None, searxng_url: str | None,
+        used: set[str], fetched_urls: set[str], failed_fetch_urls: set[str], search_urls: set[str],
     ) -> list[dict[str, str]] | dict[str, str]:
         if name in used:
             return {"status": "error", "message": "This web tool may be used once per reply."}
@@ -428,13 +464,27 @@ class OllamaAssistant:
             if name == "web_search":
                 query = WebSearchInput.model_validate_json(arguments).query
                 used.add(name)
-                results = ollama.web_search(query, api_key)
+                if searxng_url:
+                    results = searxng.search(searxng_url, query)
+                else:
+                    results = ollama.web_search(query, api_key)
                 search_urls.update(result["url"] for result in results)
                 return results
 
             url = str(WebFetchInput.model_validate_json(arguments).url)
+            if searxng_url:
+                if len(failed_fetch_urls) >= 3:
+                    return {"status": "error", "message": "Recipe page fetch attempts exhausted for this reply."}
+                if url in failed_fetch_urls:
+                    return {"status": "error", "message": "That recipe page could not be read. Try a different result."}
+                try:
+                    page = searxng.fetch_page(url)
+                except ollama.OllamaError as error:
+                    failed_fetch_urls.add(url)
+                    return {"status": "error", "message": f"{error} Try a different search result."}
+            else:
+                page = ollama.web_fetch(url, api_key)
             used.add(name)
-            page = ollama.web_fetch(url, api_key)
             fetched_urls.add(url)
             return page
         except ValidationError:

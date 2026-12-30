@@ -3,7 +3,9 @@ import os
 import unittest
 from io import BytesIO
 from pathlib import Path
+from subprocess import CalledProcessError
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import httpx
@@ -72,29 +74,40 @@ class AssistantTests(unittest.TestCase):
         self.assertEqual([recipe["name"] for recipe in json.loads(tool_result["output"])], ["Moi moi"])
 
     def test_ollama_web_tools_search_fetch_and_save(self):
+        self._check_ollama_web_recipe_import({"OLLAMA_API_KEY": "test-key"})
+
+    def test_ollama_searxng_search_fetch_and_save_without_api_key(self):
+        self._check_ollama_web_recipe_import({"SEARXNG_URL": "http://127.0.0.1:8080"})
+
+    def _check_ollama_web_recipe_import(self, environment):
+        searxng_url = environment.get("SEARXNG_URL")
         url = "https://example.com/egusi-soup"
+        blocked_url = "https://example.com/blocked"
         recipe = {
             "source_url": url, "name": "Egusi soup", "description": "A melon seed soup.",
             "cuisine": "Nigerian", "spicy": False, "cooking_time": 45,
             "ingredients": [{"ingredient": "egusi", "quantity": 1, "unit": "cup"}],
             "instructions": ["Cook the egusi mixture."],
         }
-        tool_calls = iter([
+        tool_calls = [
             ("search_recipes", {"keyword": "egusi"}),
             ("web_search", {"query": "Nigerian egusi soup recipe"}),
             ("web_fetch", {"url": url}),
             ("save_recipes", recipe),
-        ])
+        ]
+        if searxng_url:
+            tool_calls.insert(2, ("web_fetch", {"url": blocked_url}))
+        calls = iter(tool_calls)
         requests = []
 
         def respond(request, *, timeout):
             body = json.loads(request.data)
             requests.append(request.full_url)
-            if request.full_url == "https://ollama.com/api/web_search":
+            if not searxng_url and request.full_url == "https://ollama.com/api/web_search":
                 self.assertEqual(request.get_header("Authorization"), "Bearer test-key")
                 self.assertEqual(body, {"query": "Nigerian egusi soup recipe", "max_results": 3})
                 result = {"results": [{"title": "Egusi soup", "url": url, "content": "A recipe."}]}
-            elif request.full_url == "https://ollama.com/api/web_fetch":
+            elif not searxng_url and request.full_url == "https://ollama.com/api/web_fetch":
                 self.assertEqual(request.get_header("Authorization"), "Bearer test-key")
                 self.assertEqual(body, {"url": url})
                 result = {"title": "Egusi soup", "content": "Cook one cup of egusi."}
@@ -104,9 +117,11 @@ class AssistantTests(unittest.TestCase):
                 request_index = len(requests)
                 if request_index == 2:
                     self.assertEqual([tool["name"] for tool in body["tools"]], ["web_search"])
-                if request_index == 7:
+                if searxng_url and request_index == 7:
+                    self.assertIn("Try a different search result.", body["input"][-1]["output"])
+                if request_index == (9 if searxng_url else 7):
                     self.assertEqual(json.loads(body["input"][-1]["output"])["status"], "saved")
-                call = next(tool_calls, None)
+                call = next(calls, None)
                 if call is None:
                     item = {"type": "message", "content": [{"type": "output_text", "text": "Saved Egusi soup."}]}
                 else:
@@ -116,16 +131,39 @@ class AssistantTests(unittest.TestCase):
                 result = {"status": "completed", "output": [item]}
             return BytesIO(json.dumps(result).encode())
 
+        def search(request_url, *, timeout):
+            self.assertEqual(request_url, f"{searxng_url}/search?q=Nigerian+egusi+soup+recipe&format=json")
+            requests.append(request_url)
+            return BytesIO(json.dumps({
+                "results": [
+                    {"title": "Blocked recipe", "url": blocked_url, "content": "A recipe."},
+                    {"title": "Egusi soup", "url": url, "content": "A recipe."},
+                ],
+            }).encode())
+
+        def fetch(command, **kwargs):
+            requests.append(command[-1])
+            if command[-1] == blocked_url:
+                raise CalledProcessError(22, command, stderr=b"HTTP 403")
+            self.assertEqual(command[-1], url)
+            self.assertIn("example.com:443:93.184.216.34", command)
+            return SimpleNamespace(stdout=b"<p>Cook one cup of egusi.</p>\n\ntext/html")
+
         with TemporaryDirectory() as directory, patch("db.DB_PATH", Path(directory) / "test.sqlite3"):
             user_id = db.get_or_create_user("Test cook")
-            with patch.dict(os.environ, {"OLLAMA_API_KEY": "test-key"}, clear=True):
-                with patch("ollama.urlopen", side_effect=respond):
-                    answer = OllamaAssistant().reply("Find and save an egusi soup recipe.", user_id=user_id, web=True)
+            with (
+                patch.dict(os.environ, environment, clear=True),
+                patch("ollama.urlopen", side_effect=respond),
+                patch("searxng.urlopen", side_effect=search),
+                patch("searxng.socket.getaddrinfo", return_value=[(2, 1, 6, "", ("93.184.216.34", 443))]),
+                patch("searxng.subprocess.run", side_effect=fetch),
+            ):
+                answer = OllamaAssistant().reply("Find and save an egusi soup recipe.", user_id=user_id, web=True)
             saved = next(recipe for recipe in db.fetch_recipes() if recipe["source_url"] == url)
             self.assertEqual(saved["user_id"], user_id)
             self.assertEqual(saved["ingredients"], recipe["ingredients"])
         self.assertIn(url, answer)
-        self.assertEqual(len(requests), 7)
+        self.assertEqual(len(requests), 9 if searxng_url else 7)
 
     def reply_offline(self, question, arguments, answer, *, web=False, web_output=()):
         requests = []

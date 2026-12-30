@@ -2,53 +2,48 @@
 
 Ounje is a household meal planning and grocery agent. The first exercise is local recipe search, which will later become an LLM tool.
 
-## Setup
+## Run Ounje
 
-From the project folder, run `uv sync`. Use `uv run python` to try the exercise in a Python prompt.
-
-## Chat and query history
-
-With `OPENROUTER_API_KEY` set in `.env`, start a terminal chat:
+From the project folder, run:
 
 ```sh
-uv run --env-file .env python -m app chat
+uv run app.py
 ```
 
-Enter your name to select a local profile. A new name creates a profile with a UUID. Enter the same name next time to keep queries, feedback, and preferences linked to that profile. You can also pass `--user-id` to select an existing profile directly. Type `/quit` to exit.
+Ounje loads `.env` automatically. Use `--provider openrouter` or `--provider ollama` to switch for one run. Set `OUNJE_PROVIDER` in `.env` to choose a default. Without that setting, Ounje uses OpenRouter.
 
-To find and import recipes from the web, start a chat with web tools enabled:
+| Provider | Setup |
+| --- | --- |
+| OpenRouter | Set `OPENROUTER_API_KEY` in `.env`. The default model is `openrouter/free`. |
+| Ollama | Start Ollama and install `qwen3.5:2b` with `ollama pull qwen3.5:2b`, or set `OLLAMA_MODEL` to an installed tool-capable model. Set `OLLAMA_HOST` to change the server address from `http://127.0.0.1:11434`. |
+
+Both providers support `--model` and `--user-id`. Enter your name to select a profile, and use the same name in future sessions to keep your recipes, preferences, and query history together. Type `/quit` to exit.
+
+### Web recipes
+
+Add `--web` to the same command for either provider. Ask for a recipe, then say “I like that recipe” or “Save that recipe” to save the source URL, ingredients, and preparation steps to your profile. OpenRouter web search can spend credits even with `openrouter/free`.
+
+For Ollama with SearXNG, set `SEARXNG_URL=http://127.0.0.1:8080` in `.env` and start SearXNG with Docker. This setup uses no Ollama API key or web-search quota. [ollama-websearch guide](https://github.com/Webhuis/ollama-websearch#option-1-searxng-recommended--private-free-no-api-key)
 
 ```sh
-uv run --env-file .env python -m app chat --web
+SEARXNG_SECRET="$(openssl rand -hex 32)" docker compose up -d searxng
 ```
 
-Ask for a recipe, then say “I like that recipe” or “Save that recipe” once you've picked one. Ounje opens the source page and saves its URL, ingredients, and preparation steps to your profile. The same source URL is saved once per user. Web search can spend OpenRouter credits even with the free model router.
-
-### Use Ollama locally
-
-Start Ollama and make sure a tool-capable model is installed. The default is `qwen3.5:2b`. Use `ollama pull qwen3.5:2b` if you want to install that model, or choose an installed model with `--model`.
-
-```sh
-uv run --offline python -m app chat --provider ollama
-```
-
-Ollama uses its local Responses API at `http://127.0.0.1:11434` by default. Set `OLLAMA_HOST` to override the address or `OLLAMA_MODEL` to override the default model. Local recipe search, feedback, and preferences work with either provider.
-
-For Ollama web search and recipe imports, set `OLLAMA_API_KEY` in `.env` and enable `--web`. The model runs locally. Ounje sends search queries and page URLs to Ollama's hosted web tools.
-
-```sh
-uv run --env-file .env python -m app chat --provider ollama --web
-```
+SearXNG sends queries to its configured search engines, and Ounje uses `curl` to read public recipe pages. For Ollama's hosted web tools, leave `SEARXNG_URL` unset and set `OLLAMA_API_KEY` in `.env`.
 
 ### View saved queries
 
-View recent queries without calling OpenRouter:
+View the most recent 20 queries from either provider. Use `--limit` to change how many appear.
 
 ```sh
-uv run --offline python -m app queries --limit 20
+uv run app.py queries
 ```
 
 The query list shows the prompt, time, user when available, and reply status. Queries and answers are stored locally in SQLite.
+
+### Watch tool activity
+
+Add `--trace` to a chat command. In a second terminal, run `tail -F ounje.trace.log` from the project folder. The trace shows model requests, tool names, result counts or statuses, and failures for either provider. It records activity from new traced sessions.
 
 ## Exercise
 
@@ -76,13 +71,7 @@ The feedback tool is available when the app passes an existing user's ID to `Ass
 
 ## Test the assistant offline
 
-Run `uv run --offline python -m unittest -v` after setup. The tests use the OpenRouter SDK with a fake HTTP transport. They check tool arguments, local recipe results, and the follow-up request without using an API key or making network calls.
-
-For an optional live check, set `OPENROUTER_API_KEY` in `.env` and run the following from the project folder. The assistant uses `openrouter/free` and sends up to two requests per question, including the follow-up with recipe results.
-
-```sh
-uv run --env-file .env python -c 'from model import Assistant; print(Assistant().reply("Find a non-spicy Nigerian recipe."))'
-```
+Run `uv run python -m unittest -v`. The tests use fake HTTP responses to check tool arguments, local recipe results, and follow-up requests for both providers. For a live check, start a chat and ask “Find a non-spicy Nigerian recipe.”
 
 ## Model evals
 
